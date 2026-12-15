@@ -502,10 +502,46 @@ win_cmd_quote() {
   printf '"%s"' "$s"
 }
 
+# Absolute path to powershell.exe. Works with appendWindowsPath=false (not on PATH):
+# PATH → wslvar SystemRoot → /mnt/*/Windows scan. Never assumes drive letter C:.
+# Cached in POWERSHELL_EXE for the process.
+resolve_powershell() {
+  local candidate root_win root_wsl
+  if [[ -n "${POWERSHELL_EXE:-}" && -f "$POWERSHELL_EXE" ]]; then
+    printf '%s\n' "$POWERSHELL_EXE"
+    return 0
+  fi
+  if command -v powershell.exe >/dev/null 2>&1; then
+    POWERSHELL_EXE="$(command -v powershell.exe)"
+    printf '%s\n' "$POWERSHELL_EXE"
+    return 0
+  fi
+  root_win="$(wslvar -s SystemRoot 2>/dev/null | tr -d '\r')"
+  if [[ -n "$root_win" ]]; then
+    root_wsl="$(wslpath "$root_win" 2>/dev/null || true)"
+    if [[ -n "$root_wsl" ]]; then
+      candidate="$root_wsl/System32/WindowsPowerShell/v1.0/powershell.exe"
+      if [[ -f "$candidate" ]]; then
+        POWERSHELL_EXE="$candidate"
+        printf '%s\n' "$POWERSHELL_EXE"
+        return 0
+      fi
+    fi
+  fi
+  for candidate in /mnt/*/Windows/System32/WindowsPowerShell/v1.0/powershell.exe; do
+    if [[ -f "$candidate" ]]; then
+      POWERSHELL_EXE="$candidate"
+      printf '%s\n' "$POWERSHELL_EXE"
+      return 0
+    fi
+  done
+  return 1
+}
+
 # Read a Windows env/known-folder value. Retries wslvar (interop can flake), then
 # PowerShell — never hardcode drive letters, usernames, or Desktop paths.
 win_path_var() {
-  local kind="$1" name="$2" attempt val ps
+  local kind="$1" name="$2" attempt val ps ps_exe
   for attempt in 1 2 3; do
     case "$kind" in
       env) val="$(wslvar -s "$name" 2>/dev/null | tr -d '\r')" ;;
@@ -518,6 +554,7 @@ win_path_var() {
     fi
     sleep 0.4
   done
+  ps_exe="$(resolve_powershell)" || die "powershell.exe missing (Windows interop; appendWindowsPath=false is OK if SystemRoot is reachable)"
   case "$kind" in
     env)
       ps="[Environment]::GetEnvironmentVariable('$(ps_single_quote "$name")')"
@@ -527,7 +564,7 @@ win_path_var() {
       ps="[Environment]::GetFolderPath('$(ps_single_quote "$name")')"
       ;;
   esac
-  val="$(powershell.exe -NoProfile -Command "$ps" 2>/dev/null | tr -d '\r')"
+  val="$("$ps_exe" -NoProfile -Command "$ps" 2>/dev/null | tr -d '\r')"
   [[ -n "$val" ]] || die "could not resolve Windows $kind '$name' (wslvar/powershell)"
   printf '%s\n' "$val"
 }
@@ -548,12 +585,12 @@ windows_system32_exe() {
 # All Windows paths come from wslvar/wslpath + $WSL_DISTRO_NAME — no host-specific defaults.
 create_shortcut() {
   local wrapper icon up_win up_wsl wslu_dir desktop_wsl desktop_win
-  local vbs_win wsl_win wscript_win ico_win lnk_win tmp_ps tmp_win distro args
+  local vbs_win wsl_win wscript_win ico_win lnk_win tmp_ps tmp_win distro args ps_exe
   [[ -x "$STABLE_LINK/bin/pycharm.sh" ]] || die "missing launcher under $STABLE_LINK (activate symlink first)"
   [[ -n "${WSL_DISTRO_NAME:-}" ]] || die "WSL_DISTRO_NAME unset; cannot create Windows shortcut"
   command -v wslvar >/dev/null 2>&1 || die "wslvar missing (install wslu)"
   command -v wslpath >/dev/null 2>&1 || die "wslpath missing"
-  command -v powershell.exe >/dev/null 2>&1 || die "powershell.exe missing (Windows interop)"
+  ps_exe="$(resolve_powershell)" || die "powershell.exe missing (Windows interop; appendWindowsPath=false is OK if SystemRoot is reachable)"
 
   wrapper="$(ensure_launcher_wrapper)"
   ensure_wslu
@@ -604,7 +641,7 @@ create_shortcut() {
 \$s.WorkingDirectory = ''
 \$s.Save()
 EOF
-  powershell.exe -NoProfile -ExecutionPolicy Bypass -File "$tmp_win" >/dev/null
+  "$ps_exe" -NoProfile -ExecutionPolicy Bypass -File "$tmp_win" >/dev/null
   rm -f "$tmp_ps"
   log "shortcut: $SHORTCUT_NAME -> wsl.exe -d $distro -- $wrapper -> $STABLE_LINK"
 }

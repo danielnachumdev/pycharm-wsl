@@ -80,7 +80,7 @@ Encoded operational knowledge (do not regress casually):
 | WSLg fix | `-Dsun.awt.wl.Shadow=false` in `pycharm64.vmoptions` |
 | Desktop shortcut | `.lnk` → `%SystemRoot%\wscript.exe` + `%USERPROFILE%\wslu\runHidden.vbs` → `%SystemRoot%\wsl.exe -d $WSL_DISTRO_NAME -- $INSTALL_ROOT/pycharm-wsl-run` (fixed wrapper `exec`s `$STABLE_LINK/bin/pycharm.sh`). Paths resolved via `wslvar`/`wslpath` (any drive letter / user / distro). Do **not** use `wslusc -g`: its helper overwrites `DISPLAY` with the resolv.conf nameserver and breaks WSLg. Shell alias uses `$STABLE_LINK` directly. |
 | Browser | `command -v wslview >/dev/null && export BROWSER=wslview` |
-| Host WSL config | `/etc/wsl.conf` may use `systemd=true` and `appendWindowsPath=false` — **not** rewritten by this script |
+| Host WSL config | `/etc/wsl.conf` may use `systemd=true` and `appendWindowsPath=false` — **not** rewritten by this script. Shortcut creation still works: `powershell.exe` is resolved via PATH, then `wslvar SystemRoot`, then `/mnt/*/Windows/...` (no drive-letter assumption) |
 
 ---
 
