@@ -40,7 +40,7 @@ How this repo works. Product pitch: [`README.md`](README.md).
 | Concern | Command |
 | ------- | ------- |
 | Download / extract / checksum | `install` |
-| Symlink `~/downloads/pycharm`, zsh `pycharm` alias, plugins / recent projects / IDE settings, `-Dsun.awt.wl.Shadow=false`, `BROWSER=wslview`, `wslusc -g` desktop shortcut | `activate` |
+| Symlink `~/downloads/pycharm`, zsh `pycharm` alias, plugins / recent projects / IDE settings, `-Dsun.awt.wl.Shadow=false`, `BROWSER=wslview`, Windows desktop shortcut | `activate` |
 
 ### State migration (on `activate`)
 
@@ -78,7 +78,7 @@ Encoded operational knowledge (do not regress casually):
 | ----- | ------ |
 | Launch alias | `alias pycharm='( "$HOME/downloads/pycharm/bin/pycharm.sh" > /dev/null 2>&1 & )'` in `~/.zshrc` |
 | WSLg fix | `-Dsun.awt.wl.Shadow=false` in `pycharm64.vmoptions` |
-| Desktop shortcut | `wslusc -g` → **`$INSTALL_ROOT/pycharm-wsl-run`** (fixed wrapper that `exec`s `$STABLE_LINK/bin/pycharm.sh`). Needed because `wslusc` does `readlink -f` and would otherwise bake `pycharm-<version>` into the `.lnk`. Shell alias uses `$STABLE_LINK` directly. `-g` required for GUI. |
+| Desktop shortcut | `.lnk` → `%SystemRoot%\wscript.exe` + `%USERPROFILE%\wslu\runHidden.vbs` → `%SystemRoot%\wsl.exe -d $WSL_DISTRO_NAME -- $INSTALL_ROOT/pycharm-wsl-run` (fixed wrapper `exec`s `$STABLE_LINK/bin/pycharm.sh`). Paths resolved via `wslvar`/`wslpath` (any drive letter / user / distro). Do **not** use `wslusc -g`: its helper overwrites `DISPLAY` with the resolv.conf nameserver and breaks WSLg. Shell alias uses `$STABLE_LINK` directly. |
 | Browser | `command -v wslview >/dev/null && export BROWSER=wslview` |
 | Host WSL config | `/etc/wsl.conf` may use `systemd=true` and `appendWindowsPath=false` — **not** rewritten by this script |
 
@@ -105,6 +105,6 @@ Optional: `pv` — if present, downloads use `pv -p -t -e -r -b` (bytes + rate +
 
 - Keep README about **what** / why; put mechanics here.
 - Prefer `~/downloads` defaults — no private path layouts in committed docs or script defaults.
-- `activate` must keep `-g` on `wslusc` for GUI shortcuts.
+- Do not create the desktop shortcut via `wslusc -g` (breaks WSLg `DISPLAY`); use `wsl.exe` + hidden `wscript` launch.
 - Do not wipe `~/.config/JetBrains` as part of install/activate.
 - When changing version detection, verify with `./pycharm-wsl list` against a known local extract.

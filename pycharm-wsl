@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Manage JetBrains PyCharm under WSL: list / install / uninstall / activate.
 # Encodes the manual WSL setup: tarball under ~/downloads, shell alias,
-# WSLg vmoptions fix, Windows shortcut via wslu.
+# WSLg vmoptions fix, Windows shortcut (wscript + wsl.exe; not wslusc -g).
 set -euo pipefail
 
 PRODUCT_CODE="${PYCHARM_PRODUCT_CODE:-PCP}" # PCP = Professional, PCC = Community
@@ -421,7 +421,8 @@ EOF
 }
 
 ensure_wslu() {
-  if command -v wslusc >/dev/null 2>&1 && command -v wslview >/dev/null 2>&1; then
+  # wslview for BROWSER; runHidden.vbs for the Windows shortcut (we do not use wslusc).
+  if command -v wslview >/dev/null 2>&1 && [[ -f /usr/share/wslu/runHidden.vbs ]]; then
     log "wslu present"
     return 0
   fi
@@ -473,9 +474,9 @@ update_shell_alias() {
   fi
 }
 
-# Fixed-path wrapper for Windows shortcuts. wslusc runs readlink -f on the
-# command, which would bake pycharm-<version> into the .lnk if we passed the
-# stable symlink directly; this file path stays constant across activates.
+# Fixed-path wrapper for Windows shortcuts. The .lnk always points at this
+# path so activates only need to retarget the stable symlink it execs —
+# never bake pycharm-<version> into the shortcut.
 ensure_launcher_wrapper() {
   local wrapper="$INSTALL_ROOT/pycharm-wsl-run"
   ensure_install_root
@@ -489,25 +490,123 @@ EOF
   printf '%s\n' "$wrapper"
 }
 
+# Escape a string for PowerShell single-quoted literals ('' = one ').
+ps_single_quote() {
+  printf '%s' "$1" | sed "s/'/''/g"
+}
+
+# Double-quote a Windows command-line argument (paths / distro names with spaces).
+win_cmd_quote() {
+  local s="$1"
+  s="${s//\"/\\\"}"
+  printf '"%s"' "$s"
+}
+
+# Read a Windows env/known-folder value. Retries wslvar (interop can flake), then
+# PowerShell — never hardcode drive letters, usernames, or Desktop paths.
+win_path_var() {
+  local kind="$1" name="$2" attempt val ps
+  for attempt in 1 2 3; do
+    case "$kind" in
+      env) val="$(wslvar -s "$name" 2>/dev/null | tr -d '\r')" ;;
+      folder) val="$(wslvar -l "$name" 2>/dev/null | tr -d '\r')" ;;
+      *) die "win_path_var: unknown kind $kind" ;;
+    esac
+    if [[ -n "$val" ]]; then
+      printf '%s\n' "$val"
+      return 0
+    fi
+    sleep 0.4
+  done
+  case "$kind" in
+    env)
+      ps="[Environment]::GetEnvironmentVariable('$(ps_single_quote "$name")')"
+      ;;
+    folder)
+      # SpecialFolder names: Desktop, MyDocuments, ...
+      ps="[Environment]::GetFolderPath('$(ps_single_quote "$name")')"
+      ;;
+  esac
+  val="$(powershell.exe -NoProfile -Command "$ps" 2>/dev/null | tr -d '\r')"
+  [[ -n "$val" ]] || die "could not resolve Windows $kind '$name' (wslvar/powershell)"
+  printf '%s\n' "$val"
+}
+
+# Resolve %SystemRoot%\System32\<exe> without assuming drive letter C:.
+windows_system32_exe() {
+  local name="$1" root_win root_wsl candidate
+  root_win="$(win_path_var env SystemRoot)"
+  root_wsl="$(wslpath "$root_win")"
+  candidate="$root_wsl/System32/$name"
+  [[ -f "$candidate" ]] || die "missing Windows binary: $root_win\\System32\\$name"
+  wslpath -w "$candidate"
+}
+
+# Windows desktop .lnk that launches via wscript → runHidden.vbs → wsl.exe.
+# Do NOT use `wslusc -g`: its wslusc-helper.sh overwrites DISPLAY with the
+# resolv.conf nameserver (VcXsrv-era), which breaks WSLg (DISPLAY=:0).
+# All Windows paths come from wslvar/wslpath + $WSL_DISTRO_NAME — no host-specific defaults.
 create_shortcut() {
-  local icon launcher wrapper
+  local wrapper icon up_win up_wsl wslu_dir desktop_wsl desktop_win
+  local vbs_win wsl_win wscript_win ico_win lnk_win tmp_ps tmp_win distro args
   [[ -x "$STABLE_LINK/bin/pycharm.sh" ]] || die "missing launcher under $STABLE_LINK (activate symlink first)"
+  [[ -n "${WSL_DISTRO_NAME:-}" ]] || die "WSL_DISTRO_NAME unset; cannot create Windows shortcut"
+  command -v wslvar >/dev/null 2>&1 || die "wslvar missing (install wslu)"
+  command -v wslpath >/dev/null 2>&1 || die "wslpath missing"
+  command -v powershell.exe >/dev/null 2>&1 || die "powershell.exe missing (Windows interop)"
+
   wrapper="$(ensure_launcher_wrapper)"
-  icon="$STABLE_LINK/bin/pycharm.png"
   ensure_wslu
-  # -g = GUI app: uses wscript/helper (or wslg) instead of a console ubuntu.exe window.
-  local -a wslusc_args=(-g -n "$SHORTCUT_NAME")
+  distro="$WSL_DISTRO_NAME"
+
+  up_win="$(win_path_var env USERPROFILE)"
+  up_wsl="$(wslpath "$up_win")"
+  wslu_dir="$up_wsl/wslu"
+  mkdir -p "$wslu_dir"
+  if [[ ! -f "$wslu_dir/runHidden.vbs" ]]; then
+    [[ -f /usr/share/wslu/runHidden.vbs ]] || die "missing /usr/share/wslu/runHidden.vbs (reinstall wslu)"
+    cp /usr/share/wslu/runHidden.vbs "$wslu_dir/runHidden.vbs"
+  fi
+
+  icon="$STABLE_LINK/bin/pycharm.png"
   if [[ -f "$icon" ]]; then
-    # wslusc historically needed ImageMagick for PNG → shortcut icon.
     if ! command -v convert >/dev/null 2>&1; then
       log "installing imagemagick for shortcut icon (needs sudo)"
       sudo apt-get update
       sudo apt-get install -y imagemagick
     fi
-    wslusc_args+=(-i "$icon")
+    convert "$icon" -resize 256x256 "$wslu_dir/pycharm.ico"
+    ico_win="$(wslpath -w "$wslu_dir/pycharm.ico")"
+  else
+    [[ -f /usr/share/wslu/wsl-gui.ico ]] || die "no pycharm.png icon and missing /usr/share/wslu/wsl-gui.ico"
+    cp /usr/share/wslu/wsl-gui.ico "$wslu_dir/wsl-gui.ico"
+    ico_win="$(wslpath -w "$wslu_dir/wsl-gui.ico")"
   fi
-  wslusc "${wslusc_args[@]}" "$wrapper"
-  log "shortcut: $SHORTCUT_NAME -> $wrapper -> $STABLE_LINK"
+
+  desktop_win="$(win_path_var folder Desktop)"
+  desktop_wsl="$(wslpath "$desktop_win")"
+  lnk_win="$(wslpath -w "$desktop_wsl/${SHORTCUT_NAME}.lnk")"
+  vbs_win="$(wslpath -w "$wslu_dir/runHidden.vbs")"
+  wsl_win="$(windows_system32_exe wsl.exe)"
+  wscript_win="$(windows_system32_exe wscript.exe)"
+
+  # Hidden GUI launch: no console window, preserves WSLg DISPLAY/WAYLAND.
+  # Quote every path/name so spaces in USERPROFILE, Desktop, distro, or INSTALL_ROOT work.
+  args="$(win_cmd_quote "$vbs_win") $(win_cmd_quote "$wsl_win") -d $(win_cmd_quote "$distro") -- $(win_cmd_quote "$wrapper")"
+
+  tmp_ps="$(wslpath "$(win_path_var env TEMP)")/pycharm-wsl-shortcut.ps1"
+  tmp_win="$(wslpath -w "$tmp_ps")"
+  cat >"$tmp_ps" <<EOF
+\$s = (New-Object -COM WScript.Shell).CreateShortcut('$(ps_single_quote "$lnk_win")')
+\$s.TargetPath = '$(ps_single_quote "$wscript_win")'
+\$s.Arguments = '$(ps_single_quote "$args")'
+\$s.IconLocation = '$(ps_single_quote "${ico_win},0")'
+\$s.WorkingDirectory = ''
+\$s.Save()
+EOF
+  powershell.exe -NoProfile -ExecutionPolicy Bypass -File "$tmp_win" >/dev/null
+  rm -f "$tmp_ps"
+  log "shortcut: $SHORTCUT_NAME -> wsl.exe -d $distro -- $wrapper -> $STABLE_LINK"
 }
 
 # Human size for logs (e.g. 1.3G). Falls back to raw bytes.
