@@ -78,7 +78,7 @@ Encoded operational knowledge (do not regress casually):
 | ----- | ------ |
 | Launch alias | `alias pycharm='( "$HOME/downloads/pycharm/bin/pycharm.sh" > /dev/null 2>&1 & )'` in `~/.zshrc` |
 | WSLg fix | `-Dsun.awt.wl.Shadow=false` in `pycharm64.vmoptions` |
-| Desktop shortcut | `.lnk` → `%SystemRoot%\wscript.exe` + `%USERPROFILE%\wslu\runHidden.vbs` → `%SystemRoot%\wsl.exe -d $WSL_DISTRO_NAME -- $INSTALL_ROOT/pycharm-wsl-run` (fixed wrapper `exec`s `$STABLE_LINK/bin/pycharm.sh`). Paths resolved via `wslvar`/`wslpath` (any drive letter / user / distro). Do **not** use `wslusc -g`: its helper overwrites `DISPLAY` with the resolv.conf nameserver and breaks WSLg. Shell alias uses `$STABLE_LINK` directly. |
+| Desktop shortcut | `.lnk` → `%USERPROFILE%\wslu\PyCharm (WSL).exe` → `wslg.exe -d $WSL_DISTRO_NAME -- $INSTALL_ROOT/pycharm-wsl-run` (wrapper `exec`s `$STABLE_LINK/bin/pycharm.sh`). The WinExe is labeled **PyCharm (WSL)** in Task Manager; a kill-on-close job makes End Task terminate `wslg` and the Linux process. Built on activate via PowerShell `Add-Type` if missing/stale. Do **not** use `wslusc -g` (breaks WSLg `DISPLAY`) or `wscript`+`runHidden.vbs` (orphans PyCharm). Shell alias uses `$STABLE_LINK` directly. |
 | Browser | `command -v wslview >/dev/null && export BROWSER=wslview` |
 | Host WSL config | `/etc/wsl.conf` may use `systemd=true` and `appendWindowsPath=false` — **not** rewritten by this script. Shortcut creation still works: `powershell.exe` is resolved via PATH, then `wslvar SystemRoot`, then `/mnt/*/Windows/...` (no drive-letter assumption) |
 
@@ -105,6 +105,6 @@ Optional: `pv` — if present, downloads use `pv -p -t -e -r -b` (bytes + rate +
 
 - Keep README about **what** / why; put mechanics here.
 - Prefer `~/downloads` defaults — no private path layouts in committed docs or script defaults.
-- Do not create the desktop shortcut via `wslusc -g` (breaks WSLg `DISPLAY`); use `wsl.exe` + hidden `wscript` launch.
+- Do not create the desktop shortcut via `wslusc -g` (breaks WSLg `DISPLAY`) or `wscript`+`runHidden.vbs` (End Task orphans the Linux process); use `PyCharm (WSL).exe` → `wslg.exe` with a kill-on-close job so Task Manager shows “PyCharm (WSL)” and End Task closes the Linux process.
 - Do not wipe `~/.config/JetBrains` as part of install/activate.
 - When changing version detection, verify with `./pycharm-wsl list` against a known local extract.
