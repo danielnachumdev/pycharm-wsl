@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Manage JetBrains PyCharm under WSL: list / install / uninstall / activate.
 # Encodes the manual WSL setup: tarball under ~/downloads, shell alias,
-# WSLg vmoptions fix, Windows shortcut (wscript + wsl.exe; not wslusc -g).
+# WSLg vmoptions fix, Windows shortcut (PyCharm (WSL).exe → wslg; not wslusc/wscript).
 set -euo pipefail
 
 PRODUCT_CODE="${PYCHARM_PRODUCT_CODE:-PCP}" # PCP = Professional, PCC = Community
@@ -421,8 +421,8 @@ EOF
 }
 
 ensure_wslu() {
-  # wslview for BROWSER; runHidden.vbs for the Windows shortcut (we do not use wslusc).
-  if command -v wslview >/dev/null 2>&1 && [[ -f /usr/share/wslu/runHidden.vbs ]]; then
+  # wslview for BROWSER (shortcut uses wslg.exe, not wslusc/runHidden.vbs).
+  if command -v wslview >/dev/null 2>&1; then
     log "wslu present"
     return 0
   fi
@@ -569,23 +569,204 @@ win_path_var() {
   printf '%s\n' "$val"
 }
 
-# Resolve %SystemRoot%\System32\<exe> without assuming drive letter C:.
-windows_system32_exe() {
-  local name="$1" root_win root_wsl candidate
-  root_win="$(win_path_var env SystemRoot)"
-  root_wsl="$(wslpath "$root_win")"
-  candidate="$root_wsl/System32/$name"
-  [[ -f "$candidate" ]] || die "missing Windows binary: $root_win\\System32\\$name"
-  wslpath -w "$candidate"
+# Stamp baked into PyCharm (WSL).exe; bump when the C# launcher source changes.
+WINDOWS_LAUNCHER_VERSION=1
+WINDOWS_LAUNCHER_NAME='PyCharm (WSL).exe'
+
+# Build %USERPROFILE%\wslu\PyCharm (WSL).exe — a WinExe that shows as
+# "PyCharm (WSL)" in Task Manager, runs wslg.exe with our args, and uses a
+# kill-on-close job so End Task terminates the Linux process.
+# $1 = Windows-side directory for the exe (e.g. USERPROFILE\wslu as WSL path).
+ensure_windows_launcher() {
+  local out_dir="$1" out_wsl out_win marker tmp_ps tmp_win ps_exe
+  out_wsl="$out_dir/$WINDOWS_LAUNCHER_NAME"
+  out_win="$(wslpath -w "$out_wsl")"
+  marker="$out_dir/.pycharm-wsl-launcher.ver"
+  if [[ -f "$out_wsl" && -f "$marker" ]] && [[ "$(cat "$marker")" == "$WINDOWS_LAUNCHER_VERSION" ]]; then
+    printf '%s\n' "$out_win"
+    return 0
+  fi
+  if [[ -f "$out_wsl" ]] && ! rm -f "$out_wsl" 2>/dev/null; then
+    die "cannot update $out_wsl (is PyCharm open via the shortcut?). Close it and re-run activate."
+  fi
+
+  ps_exe="$(resolve_powershell)" || die "powershell.exe missing (Windows interop; appendWindowsPath=false is OK if SystemRoot is reachable)"
+  tmp_ps="$(wslpath "$(win_path_var env TEMP)")/pycharm-wsl-build-launcher.ps1"
+  tmp_win="$(wslpath -w "$tmp_ps")"
+  cat >"$tmp_ps" <<'PSEOF'
+param(
+  [Parameter(Mandatory = $true)][string]$OutPath
+)
+$ErrorActionPreference = 'Stop'
+$out = $OutPath
+$code = @'
+using System;
+using System.Diagnostics;
+using System.IO;
+using System.Reflection;
+using System.Runtime.InteropServices;
+using System.Text;
+
+[assembly: AssemblyTitle("PyCharm (WSL)")]
+[assembly: AssemblyDescription("PyCharm (WSL)")]
+[assembly: AssemblyProduct("PyCharm (WSL)")]
+[assembly: AssemblyCompany("pycharm-wsl")]
+[assembly: AssemblyFileVersion("1.0.0.0")]
+[assembly: AssemblyInformationalVersion("1.0.0.0")]
+
+internal static class Native
+{
+    public const int JobObjectExtendedLimitInformation = 9;
+    public const uint JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE = 0x2000;
+
+    [StructLayout(LayoutKind.Sequential)]
+    public struct IO_COUNTERS
+    {
+        public ulong ReadOperationCount, WriteOperationCount, OtherOperationCount;
+        public ulong ReadTransferCount, WriteTransferCount, OtherTransferCount;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    public struct JOBOBJECT_BASIC_LIMIT_INFORMATION
+    {
+        public long PerProcessUserTimeLimit, PerJobUserTimeLimit;
+        public uint LimitFlags;
+        public UIntPtr MinimumWorkingSetSize, MaximumWorkingSetSize;
+        public uint ActiveProcessLimit;
+        public UIntPtr Affinity;
+        public uint PriorityClass, SchedulingClass;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    public struct JOBOBJECT_EXTENDED_LIMIT_INFORMATION
+    {
+        public JOBOBJECT_BASIC_LIMIT_INFORMATION BasicLimitInformation;
+        public IO_COUNTERS IoInfo;
+        public UIntPtr ProcessMemoryLimit, JobMemoryLimit;
+        public UIntPtr PeakProcessMemoryUsed, PeakJobMemoryUsed;
+    }
+
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    public static extern IntPtr CreateJobObject(IntPtr lpJobAttributes, string lpName);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    public static extern bool SetInformationJobObject(
+        IntPtr hJob, int JobObjectInfoClass,
+        ref JOBOBJECT_EXTENDED_LIMIT_INFORMATION lpJobObjectInfo, uint cbJobObjectInfoLength);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    public static extern bool AssignProcessToJobObject(IntPtr hJob, IntPtr hProcess);
+
+    [DllImport("kernel32.dll")]
+    public static extern IntPtr GetCurrentProcess();
 }
 
-# Windows desktop .lnk that launches via wscript → runHidden.vbs → wsl.exe.
-# Do NOT use `wslusc -g`: its wslusc-helper.sh overwrites DISPLAY with the
-# resolv.conf nameserver (VcXsrv-era), which breaks WSLg (DISPLAY=:0).
+internal static class Program
+{
+    [STAThread]
+    static int Main(string[] args)
+    {
+        string wslg = FindWslg();
+        if (wslg == null)
+        {
+            return 1;
+        }
+
+        IntPtr job = Native.CreateJobObject(IntPtr.Zero, null);
+        if (job == IntPtr.Zero)
+        {
+            return 1;
+        }
+        var info = new Native.JOBOBJECT_EXTENDED_LIMIT_INFORMATION();
+        info.BasicLimitInformation.LimitFlags = Native.JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+        if (!Native.SetInformationJobObject(
+                job, Native.JobObjectExtendedLimitInformation, ref info,
+                (uint)Marshal.SizeOf(typeof(Native.JOBOBJECT_EXTENDED_LIMIT_INFORMATION))))
+        {
+            return 1;
+        }
+        // Parent in the job => child wslg inherits; End Task on us closes the job and kills wslg/Linux.
+        if (!Native.AssignProcessToJobObject(job, Native.GetCurrentProcess()))
+        {
+            return 1;
+        }
+
+        var psi = new ProcessStartInfo
+        {
+            FileName = wslg,
+            Arguments = QuoteArgs(args),
+            UseShellExecute = false,
+        };
+        using (Process child = Process.Start(psi))
+        {
+            if (child == null)
+            {
+                return 1;
+            }
+            child.WaitForExit();
+            return child.ExitCode;
+        }
+    }
+
+    static string FindWslg()
+    {
+        string pathEnv = Environment.GetEnvironmentVariable("PATH") ?? "";
+        foreach (string dir in pathEnv.Split(Path.PathSeparator))
+        {
+            if (string.IsNullOrWhiteSpace(dir)) continue;
+            string candidate = Path.Combine(dir.Trim(), "wslg.exe");
+            if (File.Exists(candidate)) return candidate;
+        }
+        string pf = Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles);
+        string store = Path.Combine(pf, "WSL", "wslg.exe");
+        if (File.Exists(store)) return store;
+        return null;
+    }
+
+    static string QuoteArgs(string[] args)
+    {
+        var sb = new StringBuilder();
+        for (int i = 0; i < args.Length; i++)
+        {
+            if (i > 0) sb.Append(' ');
+            string a = args[i] ?? "";
+            if (a.Length == 0) { sb.Append("\"\""); continue; }
+            bool quote = a.IndexOfAny(new[] { ' ', '\t', '"' }) >= 0;
+            if (!quote) { sb.Append(a); continue; }
+            sb.Append('"');
+            for (int j = 0; j < a.Length; j++)
+            {
+                if (a[j] == '"') sb.Append('\\');
+                sb.Append(a[j]);
+            }
+            sb.Append('"');
+        }
+        return sb.ToString();
+    }
+}
+'@
+Add-Type -TypeDefinition $code -OutputAssembly $out -OutputType WindowsApplication
+PSEOF
+  if ! "$ps_exe" -NoProfile -ExecutionPolicy Bypass -File "$tmp_win" -OutPath "$out_win" >/dev/null; then
+    rm -f "$tmp_ps"
+    die "failed to build Windows launcher: $out_win"
+  fi
+  rm -f "$tmp_ps"
+  [[ -f "$out_wsl" ]] || die "failed to build Windows launcher: $out_win"
+  printf '%s\n' "$WINDOWS_LAUNCHER_VERSION" >"$marker"
+  # stderr: caller captures stdout as the .exe path
+  printf '+ windows launcher: %s (Task Manager: PyCharm (WSL))\n' "$out_win" >&2
+  printf '%s\n' "$out_win"
+}
+
+# Windows desktop .lnk → PyCharm (WSL).exe → wslg.exe -d Distro -- wrapper.
+# The WinExe is labeled "PyCharm (WSL)" in Task Manager; a kill-on-close job
+# ensures End Task terminates wslg and the Linux process. Do NOT use
+# wscript + runHidden.vbs (orphans PyCharm) or `wslusc -g` (breaks WSLg DISPLAY).
 # All Windows paths come from wslvar/wslpath + $WSL_DISTRO_NAME — no host-specific defaults.
 create_shortcut() {
-  local wrapper icon up_win up_wsl wslu_dir desktop_wsl desktop_win
-  local vbs_win wsl_win wscript_win ico_win lnk_win tmp_ps tmp_win distro args ps_exe
+  local wrapper icon up_win up_wsl icon_dir desktop_wsl desktop_win
+  local launcher_win ico_win lnk_win tmp_ps tmp_win distro args ps_exe
   [[ -x "$STABLE_LINK/bin/pycharm.sh" ]] || die "missing launcher under $STABLE_LINK (activate symlink first)"
   [[ -n "${WSL_DISTRO_NAME:-}" ]] || die "WSL_DISTRO_NAME unset; cannot create Windows shortcut"
   command -v wslvar >/dev/null 2>&1 || die "wslvar missing (install wslu)"
@@ -598,12 +779,8 @@ create_shortcut() {
 
   up_win="$(win_path_var env USERPROFILE)"
   up_wsl="$(wslpath "$up_win")"
-  wslu_dir="$up_wsl/wslu"
-  mkdir -p "$wslu_dir"
-  if [[ ! -f "$wslu_dir/runHidden.vbs" ]]; then
-    [[ -f /usr/share/wslu/runHidden.vbs ]] || die "missing /usr/share/wslu/runHidden.vbs (reinstall wslu)"
-    cp /usr/share/wslu/runHidden.vbs "$wslu_dir/runHidden.vbs"
-  fi
+  icon_dir="$up_wsl/wslu"
+  mkdir -p "$icon_dir"
 
   icon="$STABLE_LINK/bin/pycharm.png"
   if [[ -f "$icon" ]]; then
@@ -612,30 +789,28 @@ create_shortcut() {
       sudo apt-get update
       sudo apt-get install -y imagemagick
     fi
-    convert "$icon" -resize 256x256 "$wslu_dir/pycharm.ico"
-    ico_win="$(wslpath -w "$wslu_dir/pycharm.ico")"
+    convert "$icon" -resize 256x256 "$icon_dir/pycharm.ico"
+    ico_win="$(wslpath -w "$icon_dir/pycharm.ico")"
   else
     [[ -f /usr/share/wslu/wsl-gui.ico ]] || die "no pycharm.png icon and missing /usr/share/wslu/wsl-gui.ico"
-    cp /usr/share/wslu/wsl-gui.ico "$wslu_dir/wsl-gui.ico"
-    ico_win="$(wslpath -w "$wslu_dir/wsl-gui.ico")"
+    cp /usr/share/wslu/wsl-gui.ico "$icon_dir/wsl-gui.ico"
+    ico_win="$(wslpath -w "$icon_dir/wsl-gui.ico")"
   fi
+
+  launcher_win="$(ensure_windows_launcher "$icon_dir")"
 
   desktop_win="$(win_path_var folder Desktop)"
   desktop_wsl="$(wslpath "$desktop_win")"
   lnk_win="$(wslpath -w "$desktop_wsl/${SHORTCUT_NAME}.lnk")"
-  vbs_win="$(wslpath -w "$wslu_dir/runHidden.vbs")"
-  wsl_win="$(windows_system32_exe wsl.exe)"
-  wscript_win="$(windows_system32_exe wscript.exe)"
 
-  # Hidden GUI launch: no console window, preserves WSLg DISPLAY/WAYLAND.
-  # Quote every path/name so spaces in USERPROFILE, Desktop, distro, or INSTALL_ROOT work.
-  args="$(win_cmd_quote "$vbs_win") $(win_cmd_quote "$wsl_win") -d $(win_cmd_quote "$distro") -- $(win_cmd_quote "$wrapper")"
+  # Quote distro / wrapper so spaces in names or INSTALL_ROOT work.
+  args="-d $(win_cmd_quote "$distro") -- $(win_cmd_quote "$wrapper")"
 
   tmp_ps="$(wslpath "$(win_path_var env TEMP)")/pycharm-wsl-shortcut.ps1"
   tmp_win="$(wslpath -w "$tmp_ps")"
   cat >"$tmp_ps" <<EOF
 \$s = (New-Object -COM WScript.Shell).CreateShortcut('$(ps_single_quote "$lnk_win")')
-\$s.TargetPath = '$(ps_single_quote "$wscript_win")'
+\$s.TargetPath = '$(ps_single_quote "$launcher_win")'
 \$s.Arguments = '$(ps_single_quote "$args")'
 \$s.IconLocation = '$(ps_single_quote "${ico_win},0")'
 \$s.WorkingDirectory = ''
@@ -643,7 +818,7 @@ create_shortcut() {
 EOF
   "$ps_exe" -NoProfile -ExecutionPolicy Bypass -File "$tmp_win" >/dev/null
   rm -f "$tmp_ps"
-  log "shortcut: $SHORTCUT_NAME -> wsl.exe -d $distro -- $wrapper -> $STABLE_LINK"
+  log "shortcut: $SHORTCUT_NAME -> PyCharm (WSL).exe -d $distro -- $wrapper -> $STABLE_LINK"
 }
 
 # Human size for logs (e.g. 1.3G). Falls back to raw bytes.
